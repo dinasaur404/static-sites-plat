@@ -25,13 +25,13 @@ namespace = "internal-sites" # make sure this is the same as the DISPATCH_NAMESP
 [[ d1_databases ]]
 binding = "DB"
 database_name = "internal-sites-platform"
-database_id = "4b54ea64-7b07-4370-a3a9-46a60badf066"
+database_id = "YOUR_DATABASE_ID_HERE"
 preview_database_id = ""
 
 [vars]
 DISPATCH_NAMESPACE_NAME = "internal-sites"
-ACCOUNT_ID = "ede31cad5fa379850e090febbeaba602"
+ACCOUNT_ID = "YOUR_ACCOUNT_ID_HERE"
 SITE_DOMAIN = "internal-company.com"
 DEPLOY_PATH = "/deploy"
 # Set to "true" only for local development without Cloudflare Access.
-DISABLE_ACCESS_IDENTITY_CHECK = "true"
+DISABLE_ACCESS_IDENTITY_CHECK = "false"
