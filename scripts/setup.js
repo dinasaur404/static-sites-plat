@@ -66,6 +66,19 @@ function getWorkerNameFromConfig() {
   return null;
 }
 
+function getDispatchNamespaceFromConfig() {
+  const configPath = path.join(process.cwd(), 'wrangler.toml');
+
+  if (!fs.existsSync(configPath)) {
+    return null;
+  }
+
+  const configContent = fs.readFileSync(configPath, 'utf8');
+  const namespaceMatch = configContent.match(/^DISPATCH_NAMESPACE_NAME\s*=\s*['"](.*?)['"]$/m);
+
+  return namespaceMatch ? namespaceMatch[1] : null;
+}
+
 function main() {
   log('blue', '🚀 Setting up dispatch namespace...\n');
   
@@ -79,26 +92,28 @@ function main() {
       process.exit(1);
     }
     
-    // Create dispatch namespace using worker name
-    log('yellow', `📦 Creating dispatch namespace '${workerName}'...`);
-    const createResult = execCommand(`npx wrangler dispatch-namespace create ${workerName}`);
+    const dispatchNamespace = getDispatchNamespaceFromConfig() || workerName;
+
+    // Create dispatch namespace using configured platform namespace.
+    log('yellow', `📦 Creating dispatch namespace '${dispatchNamespace}'...`);
+    const createResult = execCommand(`npx wrangler dispatch-namespace create ${dispatchNamespace}`);
     
     if (createResult.success) {
-      log('green', `✅ Successfully created dispatch namespace '${workerName}'`);
+      log('green', `✅ Successfully created dispatch namespace '${dispatchNamespace}'`);
     } else if (
       createResult.output.includes('already exists') || 
       createResult.output.includes('namespace with that name already exists') ||
       createResult.output.includes('A namespace with this name already exists')
     ) {
-      log('green', `✅ Dispatch namespace '${workerName}' already exists`);
+      log('green', `✅ Dispatch namespace '${dispatchNamespace}' already exists`);
     } else {
       log('yellow', `⚠️  Namespace creation had issues: ${createResult.error}`);
       log('yellow', '   Continuing - deployment flow will handle this');
     }
     
     log('green', '\n✅ Namespace setup completed!');
-    log('blue', '📋 Database will be auto-created during deployment');
-    log('blue', '📋 App will initialize automatically on first request');
+    log('blue', '📋 Create the D1 database with `npx wrangler d1 create internal-sites-platform` before deploy');
+    log('blue', '📋 Database tables initialize automatically on first request');
     
   } catch (error) {
     log('red', `\n❌ Setup failed: ${error.message}`);

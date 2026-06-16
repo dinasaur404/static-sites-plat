@@ -1,137 +1,137 @@
-# Workers for Platforms Template
+# Internal Sites
 
-Build a website builder platform where users can create and deploy websites with custom domains using [Cloudflare Workers for Platforms](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/).
+Give your company a simple place to deploy internal static sites.
 
-One-click deploy not ready _yet_... use instructions below to deploy  
+Employees go to:
 
-[![Deploy to Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/dinasaur404/platform-template)
+```txt
+https://internal-company.com/deploy
+```
 
-## Setup
+They upload a folder or ZIP and get a URL like:
 
-### 1. Clone and Install
+```txt
+https://my-site.internal-company.com
+```
+
+Every site requires company login.
+
+## Deploy to Cloudflare
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/dinasaur404/platform-template)
+
+After deploy, finish two account-level steps:
+
+1. Add an Access policy to the deployed Worker.
+2. Add routes for your platform domain.
+
+## Set Up
+
+### 1. Deploy this app
+
+Use the Deploy to Cloudflare button above.
+
+During setup, configure:
+
+```txt
+SITE_DOMAIN=internal-company.com
+DEPLOY_PATH=/deploy
+DISPATCH_NAMESPACE_NAME=internal-sites
+```
+
+You will also need a secret named:
+
+```txt
+DISPATCH_NAMESPACE_API_TOKEN
+```
+
+This token needs permission to deploy Workers in your account:
+
+```txt
+Account: Workers Scripts: Edit
+```
+
+If deploying manually:
+
 ```bash
-git clone https://github.com/dinasaur404/workers-platform-template.git
-cd workers-platform-template
 npm install
-```
-
-### 2. Create Database
-Create a [D1 database](https://developers.cloudflare.com/d1/) to store project data:
-```bash
-npx wrangler d1 create workers-platform-template
-```
-Copy the database ID and update `wrangler.toml`:
-```toml
-database_id = "your-database-id-here"
-```
-
-### 3. Create Dispatch Namespace
-Create a [dispatch namespace](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/get-started/configuration/#2-create-a-dispatch-namespace) for deploying user scripts:
-```bash
-npx wrangler dispatch-namespace create workers-platform-template
-```
-
-### 4. Configure Basic Settings
-Update these values in `wrangler.toml`:
-```toml
-[vars]
-DISPATCH_NAMESPACE_NAME = "workers-platform-template"
-ACCOUNT_ID = "your-account-id"  # From Cloudflare dashboard sidebar
-```
-
-### 5. Create API Tokens
-
-**Dispatch Token** — Used to deploy user websites to your [Workers for Platforms namespace](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/get-started/configuration/#3-create-an-api-token):
-1. Go to [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens)
-2. Create token with permissions: `Account:Workers Scripts:Edit`
-3. Set as secret: `echo "your-token" | wrangler secret put DISPATCH_NAMESPACE_API_TOKEN`
-
-**Custom Hostnames Token** (Optional) — Used to automatically setup SSL for user domains via [Custom Hostnames](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/):
-1. Create token with permissions: `Zone:Custom Hostnames:Edit` + `Zone:Zone:Read`
-2. Set as secret: `echo "your-token" | wrangler secret put CLOUDFLARE_API_TOKEN`
-
-### 6. Deploy
-```bash
+npx wrangler d1 create internal-sites-platform
+npx wrangler dispatch-namespace create internal-sites
+npx wrangler secret put DISPATCH_NAMESPACE_API_TOKEN
 npx wrangler deploy
 ```
 
-### 7. Initialize
-Visit your worker URL and add `/init` to setup the database:
-```
-https://your-worker.workers.dev/init
-```
+### 2. Require company login
 
-## Custom Domain Setup (Optional)
+Create one Access policy for the deployed Worker.
 
-If you want branded URLs like `build.yoursite.com` instead of `your-worker.workers.dev`:
+In the Cloudflare dashboard:
 
-### 1. Configure Domain
-Add to `wrangler.toml`:
+1. Go to **Zero Trust** > **Access** > **Applications**.
+2. Create a **Self-hosted** application.
+3. Choose **Worker** as the destination.
+4. Select this deployed Worker.
+5. Allow your company users.
+6. Choose your company identity provider.
+
+This makes users sign in before they can use the deploy page or view any deployed site.
+
+### 3. Attach your platform domain
+
+Route your deploy page and site subdomains to the Worker:
+
 ```toml
-[vars]
-CUSTOM_DOMAIN = "yoursite.com"
-CLOUDFLARE_ZONE_ID = "your-zone-id"  # From domain overview page
-
 routes = [
-  { pattern = "*/*", zone_name = "yoursite.com" }
+  { pattern = "internal-company.com/deploy*", zone_name = "internal-company.com" },
+  { pattern = "*.internal-company.com/*", zone_name = "internal-company.com" }
 ]
 ```
 
-### 2. Add DNS Records
-- `build.yoursite.com` → Your worker
-- `*.yoursite.com` → Your worker (for user subdomains)
+Create DNS records for:
 
-Your users can then connect their own domains which will automatically get SSL certificates via [Cloudflare for SaaS Custom Hostnames](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/).
-
-## Local Development
-
-Create `.dev.vars` file:
-```bash
-DISPATCH_NAMESPACE_API_TOKEN=your-dispatch-token
-CLOUDFLARE_API_TOKEN=your-cloudflare-token
+```txt
+internal-company.com
+*.internal-company.com
 ```
 
-Run locally:
-```bash
-npx wrangler dev --remote
+Now employees can deploy from:
+
+```txt
+https://internal-company.com/deploy
 ```
 
-## How It Works
+And sites will be available at:
 
-- **Builder**: Visit the root URL to create websites
-- **User Sites**: Each project gets a subdomain like `projectname.yoursite.com`
-- **Custom Domains**: Users can connect their own domains with automatic SSL via Custom Hostnames
-- **Multi-tenant**: Each user's code runs in isolation using [Workers for Platforms](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/)
+```txt
+https://site-name.internal-company.com
+```
 
-## Admin
+## Use
 
-Visit `/admin` to see all projects and debug issues.
+1. Open `/deploy`.
+2. Enter a site name.
+3. Upload a folder or ZIP.
+4. Click **Deploy site**.
+5. Open or copy the generated URL.
 
-### ⚠️ Security: Protect Admin Access
+The uploaded folder or ZIP must include an `index.html`.
 
-**IMPORTANT**: The admin page exposes sensitive database and infrastructure information. For production deployments, protect it with [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/applications/configure-apps/self-hosted-apps/):
+## Local Testing
 
-1. **Create Access Application**:
-   - Go to Cloudflare Zero Trust dashboard → Access → Applications
-   - Create Self-hosted application
-   - Application domain: `yourdomain.com/admin*`
+For local testing without company login:
 
-2. **Configure Access Policy**:
-   - Policy name: `Admin Access`
-   - Action: `Allow`
-   - Include rule: `Emails` → Add your email address
+```txt
+DISABLE_ACCESS_IDENTITY_CHECK=true
+```
 
-This ensures only authorized users can access admin functionality while keeping the rest of your platform public.
-## Troubleshooting
+In local/demo mode, site URLs use:
 
-**"Dispatch namespace not found"**: Check your API token has `Workers Scripts:Edit` permission and the namespace exists
+```txt
+/sites/site-name/
+```
 
-**"Custom domain not working"**: Verify your [Custom Hostnames API token](https://developers.cloudflare.com/cloudflare-for-platforms/cloudflare-for-saas/security/api-tokens/) permissions and DNS records
+Production should use wildcard subdomains:
 
-**Database errors**: Visit `/init` to reset the database
-
-**Debug logs**: Run `npx wrangler tail` to see real-time logs
-
----
-
-This template is production-ready but add rate limiting and input validation for public use.
+```txt
+https://site-name.internal-company.com
+```

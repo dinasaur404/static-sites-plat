@@ -3,15 +3,13 @@
 
 import { Context, MiddlewareHandler } from 'hono';
 
-import { D1QB } from 'workers-qb';
-
 import { Env } from './env';
 
 export const withDb: MiddlewareHandler<{
   Bindings: Env
-  Variables: { db: D1QB }
+  Variables: { db: D1Database }
 }> = async (c, next) => {
-  c.set("db", new D1QB(c.env.DB));
+  c.set("db", c.env.DB);
   await next();
 };
 

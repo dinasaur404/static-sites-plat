@@ -1,334 +1,332 @@
-// Copyright (c) 2022 Cloudflare, Inc.
-// Licensed under the APACHE LICENSE, VERSION 2.0 license found in the LICENSE file or at http://www.apache.org/licenses/LICENSE-2.0
-
 import { Hono } from 'hono';
 
-import { FetchTable, Initialize, CreateProject, GetProjectBySubdomain, GetProjectByCustomHostname } from './db';
+import { requireAccessIdentity } from './access';
+import { normalizeSlug, parseStaticSiteUpload } from './assets';
+import { CreateDeployment, CreateSite, FetchTable, GetSiteBySlug, HasSitesTable, Initialize, UpdateSite } from './db';
 import type { Env } from './env';
-import {
-  DeleteScriptInDispatchNamespace,
-  GetScriptsInDispatchNamespace,
-  PutScriptInDispatchNamespace,
-} from './resource';
-import { handleDispatchError, withDb } from './router';
-import { renderPage, BuildTable, BuildWebsitePage } from './render';
-import { Project } from './types';
-import { createCustomHostname, getCustomHostnameStatus } from './cloudflare-api';
-import { D1QB } from 'workers-qb';
+import { DeleteScriptInDispatchNamespace, GetScriptsInDispatchNamespace, PutStaticSiteInDispatchNamespace, SmokeTestStaticAssetUpload, SmokeTestStaticSiteDeploy } from './resource';
+import { BuildTable } from './render';
+import { withDb } from './router';
+import { Deployment, Site } from './types';
+import { renderDeployPage, renderNotFound, renderShell } from './ui';
 
-const app = new Hono<{ Bindings: Env }>();
+const app = new Hono<{ Bindings: Env; Variables: { db: D1Database } }>();
 
-// Auto-initialization flag - tracks if DB has been initialized
 let isInitialized = false;
 
-/**
- * Automatically initialize database schema on first request
- */
-async function autoInitializeDatabase(db: D1QB): Promise<void> {
+async function autoInitializeDatabase(db: D1Database): Promise<void> {
   if (isInitialized) {
-    return; // Already initialized in this worker instance
+    return;
   }
-  
+
   try {
-    console.log('🔍 Checking database initialization...');
-    
-    // Check if projects table exists by trying to query it
-    const tableCheck = await db.fetchOne({
-      tableName: 'sqlite_master',
-      fields: 'name',
-      where: {
-        conditions: 'type = ? AND name = ?',
-        params: ['table', 'projects']
-      }
-    });
-    
-    if (!tableCheck.results) {
-      console.log('🗄️  Creating database schema...');
-      
-      // Create projects table
-      await db.createTable({
-        tableName: 'projects',
-        schema: 'id TEXT PRIMARY KEY, name TEXT NOT NULL, subdomain TEXT UNIQUE NOT NULL, custom_hostname TEXT, script_content TEXT NOT NULL, created_on TEXT NOT NULL, modified_on TEXT NOT NULL',
-        ifNotExists: true
-      });
-      
-      console.log('✅ Database schema created successfully');
-    } else {
-      console.log('✅ Database schema already exists');
+    if (!(await HasSitesTable(db))) {
+      await Initialize(db);
     }
-    
-    isInitialized = true;
-    
-  } catch (error) {
-    console.error('❌ Database initialization error:', error);
-    // Don't throw - let the app continue, it might work anyway
-    // Set flag to true to avoid repeated attempts
+  } finally {
     isInitialized = true;
   }
 }
 
-// Enhanced withDb middleware that includes auto-initialization
 const withDbAndInit = async (c: any, next: any) => {
-  // First apply the original withDb middleware
   await withDb(c, async () => {
-    // Auto-initialize database on first request
-    if (!isInitialized && c.var.db) {
-      await autoInitializeDatabase(c.var.db);
-    }
+    await autoInitializeDatabase(c.var.db);
     await next();
   });
 };
 
-// Project routing middleware - handles both subdomains and custom hostnames
-app.use('*', withDbAndInit, async (c, next) => {
-  const customDomain = c.env.CUSTOM_DOMAIN;
-  const builderSubdomain = c.env.BUILDER_SUBDOMAIN || 'build';
-  const url = new URL(c.req.url);
-  const host = url.hostname;
-  const path = url.pathname;
+app.use('*', withDbAndInit);
 
-  let project: any = null;
+app.get('/favicon.ico', () => new Response(null, { status: 204 }));
 
-  if (customDomain) {
-    // Check if this is a subdomain of our custom domain
-    if (host.endsWith(`.${customDomain}`)) {
-      const subdomain = host.replace(`.${customDomain}`, '');
-      
-      // Skip if this is the builder subdomain
-      if (subdomain === builderSubdomain) {
-        await next();
-        return;
-      }
-      
-      // Look up project by subdomain
-      project = await GetProjectBySubdomain(c.var.db, subdomain);
-    } else {
-      // Check if this is a custom hostname (vanity domain)
-      project = await GetProjectByCustomHostname(c.var.db, host);
-    }
-  } else {
-    // Workers.dev routing: workername.workers.dev/projectname
-    if (path.startsWith('/') && path.length > 1) {
-      const subdomain = path.substring(1).split('/')[0];
-      
-      // Skip common paths
-      if (['admin', 'projects', 'upload', 'init', 'dispatch', 'favicon.ico'].includes(subdomain)) {
-        await next();
-        return;
-      }
-      
-      // Look up project by subdomain
-      project = await GetProjectBySubdomain(c.var.db, subdomain);
-    }
-  }
+app.get('/', (c) => c.redirect(deployPath(c.env)));
 
-  if (project) {
-    try {
-      let requestToForward = c.req.raw;
-      
-      // For workers.dev, strip the project path
-      if (!customDomain || !host.endsWith(`.${customDomain}`)) {
-        const subdomain = path.substring(1).split('/')[0];
-        const newUrl = new URL(c.req.url);
-        newUrl.pathname = path.substring(subdomain.length + 1) || '/';
-        requestToForward = new Request(newUrl.toString(), {
-          method: c.req.method,
-          headers: c.req.headers,
-          body: c.req.body
-        });
-      }
+app.get('/deploy', (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
 
-      // Deploy the project script to the dispatch namespace if it doesn't exist
-      const worker = c.env.dispatcher.get(project.subdomain);
-      return await worker.fetch(requestToForward);
-    } catch (e) {
-      // If worker doesn't exist, deploy it first
-      await PutScriptInDispatchNamespace(c.env, project.subdomain, project.script_content);
-      const worker = c.env.dispatcher.get(project.subdomain);
-      
-      let requestToForward = c.req.raw;
-      if (!customDomain || !host.endsWith(`.${customDomain}`)) {
-        const subdomain = path.substring(1).split('/')[0];
-        const newUrl = new URL(c.req.url);
-        newUrl.pathname = path.substring(subdomain.length + 1) || '/';
-        requestToForward = new Request(newUrl.toString(), {
-          method: c.req.method,
-          headers: c.req.headers,
-          body: c.req.body
-        });
-      }
-      
-      return await worker.fetch(requestToForward);
-    }
-  }
-  
-  await next();
+  return c.html(renderDeployPage({ siteDomain: siteDomain(c.env), deployPath: deployPath(c.env) }));
 });
 
-app.get('/favicon.ico', () => {
-  return new Response();
-});
+app.get('/admin', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
 
-/*
- * Main page - Build a website interface
- */
-app.get('/', (c) => {
-  const customDomain = c.env.CUSTOM_DOMAIN;
-  return c.html(renderPage(BuildWebsitePage, { customDomain }));
-});
+  let body = `<section class="panel"><p class="eyebrow">Admin</p><h1>Internal Sites</h1><p class="lede">Signed in as ${escapeHtml(identity.email)}</p>`;
 
-/*
- * Admin page - For debugging/management (hidden)
- */
-app.get('/admin', withDbAndInit, async (c) => {
-  let body = `
-    <hr class="solid"><br/>
-    <div>
-      <form style="display: inline" action="/init"><input type="submit" value="Initialize" /></form>
-      <small> - Resets db and dispatch namespace to initial state</small>
-    </div>
-    <h2>DB Tables</h2>`;
-
-  /*
-    * DB data
-    */
   try {
-    body += BuildTable('projects', await FetchTable(c.var.db, 'projects'));
-  } catch (e) {
-    body += '<div>No DB data. Database will auto-initialize on first project creation.</div>';
+    body += '<h2>Sites</h2>' + BuildTable('sites', await FetchTable(c.var.db, 'sites'));
+    body += '<h2>Deployments</h2>' + BuildTable('deployments', await FetchTable(c.var.db, 'deployments'));
+  } catch (error) {
+    body += `<p>Could not load admin data: ${escapeHtml(errorMessage(error))}</p>`;
   }
 
-  /*
-    * Dispatch Namespace data
-    */
   try {
     const scripts = await GetScriptsInDispatchNamespace(c.env);
-    body += '</br><h2>Dispatch Namespace</h2>';
-    body += BuildTable(c.env.DISPATCH_NAMESPACE_NAME, scripts);
-  } catch (e) {
-    console.log(JSON.stringify(e, Object.getOwnPropertyNames(e)));
-    body += `<div>Dispatch namespace "${c.env.DISPATCH_NAMESPACE_NAME}" was not found.</div>`;
+    body += '<h2>Dispatch namespace</h2>' + BuildTable(c.env.DISPATCH_NAMESPACE_NAME, scripts);
+  } catch (error) {
+    body += `<p>Could not load dispatch namespace: ${escapeHtml(errorMessage(error))}</p>`;
   }
 
-  return c.html(renderPage(body));
+  body += '</section>';
+
+  return c.html(renderShell(body, { title: 'Internal Sites Admin', siteDomain: siteDomain(c.env), deployPath: deployPath(c.env) }));
 });
 
-/*
- * Initialize example data (now optional since auto-init handles schema)
- */
-app.get('/init', withDbAndInit, async (c) => {
-  const scripts = await GetScriptsInDispatchNamespace(c.env);
-  await Promise.all(scripts.map(async (script) => DeleteScriptInDispatchNamespace(c.env, script.id)));
-  await Initialize(c.var.db);
-  return Response.redirect(c.req.url.replace('/init', ''));
-});
+app.post('/api/sites/deploy', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
 
-/*
- * Create a new project
- */ 
-app.post('/projects', withDbAndInit, async (c) => {
   try {
-    const { name, subdomain, script_content, custom_hostname } = await c.req.json();
-    
-    // Validate input
-    if (!name || !subdomain || !script_content) {
-      return c.text('Missing required fields: name, subdomain, script_content', 400);
+    const upload = await parseStaticSiteUpload(c.req.raw);
+    const existingSite = await GetSiteBySlug(c.var.db, upload.slug);
+    const now = new Date().toISOString();
+    const site = existingSite || buildSite(upload.name, upload.slug, identity.email, now);
+
+    if (existingSite && existingSite.owner_email !== identity.email) {
+      return c.json({ error: 'Site slug is already owned by another user' }, 409);
     }
-    
-    // Validate subdomain format
-    if (!/^[a-z0-9-]+$/.test(subdomain)) {
-      return c.text('Subdomain must only contain lowercase letters, numbers, and hyphens', 400);
+
+    if (!existingSite) {
+      await CreateSite(c.var.db, site);
     }
-    
-    // Check if subdomain already exists
-    const existingProject = await GetProjectBySubdomain(c.var.db, subdomain);
-    if (existingProject) {
-      return c.text('Subdomain already exists', 409);
-    }
-    
-    // Check if custom hostname already exists
-    if (custom_hostname) {
-      const existingCustomHostname = await GetProjectByCustomHostname(c.var.db, custom_hostname);
-      if (existingCustomHostname) {
-        return c.text('Custom hostname already exists', 409);
-      }
-    }
-    
-    // Create project
-    const project: Project = {
-      id: `project-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
-      name,
-      subdomain,
-      custom_hostname: custom_hostname || null,
-      script_content,
-      created_on: new Date().toISOString(),
-      modified_on: new Date().toISOString(),
+
+    const deploy = await PutStaticSiteInDispatchNamespace(c.env, upload.slug, upload.assets);
+    const deployment: Deployment = {
+      id: deploy.deploymentId,
+      site_id: site.id,
+      status: 'success',
+      file_count: deploy.fileCount,
+      total_bytes: deploy.totalBytes,
+      manifest_json: JSON.stringify(deploy.manifest),
+      created_at: now,
+      created_by_email: identity.email,
     };
-    
-    // Save to database
-    await CreateProject(c.var.db, project);
-    
-    // Deploy script to dispatch namespace
-    await PutScriptInDispatchNamespace(c.env, subdomain, script_content);
-    
-    // Create custom hostname if provided
-    if (custom_hostname) {
-      const hostnameCreated = await createCustomHostname(c.env, custom_hostname);
-      if (!hostnameCreated) {
-        console.warn(`Failed to create custom hostname: ${custom_hostname}`);
-      }
-    }
-    
-    return c.text('Project created successfully', 201);
+
+    await CreateDeployment(c.var.db, deployment);
+    await UpdateSite(c.var.db, site.id, {
+      latest_deployment_id: deployment.id,
+      updated_at: now,
+    });
+
+    return c.json({
+      slug: upload.slug,
+      url: siteUrl(c.req.raw, c.env, upload.slug),
+      fileCount: deploy.fileCount,
+      totalBytes: deploy.totalBytes,
+      protectedByAccess: true,
+    }, 201);
   } catch (error) {
-    console.error('Error creating project:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    return c.text(`Internal server error: ${errorMessage}`, 500);
+    console.error('Deploy failed', error);
+    return c.json({ error: errorMessage(error) }, 400);
   }
 });
 
-/*
- * Check custom domain status
- */
-app.get('/projects/:subdomain/custom-domain-status', withDbAndInit, async (c) => {
+app.get('/api/sites/:slug', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
+
+  const slug = normalizeSlug(c.req.param('slug'));
+  const site = await GetSiteBySlug(c.var.db, slug);
+
+  if (!site) {
+    return c.json({ error: 'Site not found' }, 404);
+  }
+
+  return c.json({ ...site, url: siteUrl(c.req.raw, c.env, site.slug) });
+});
+
+app.get('/api/debug/static-assets', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
+
   try {
-    const subdomain = c.req.param('subdomain');
-    
-    // Get project by subdomain
-    const project = await GetProjectBySubdomain(c.var.db, subdomain);
-    if (!project) {
-      return c.text('Project not found', 404);
-    }
-    
-    // Check if project has custom hostname
-    if (!project.custom_hostname) {
-      return c.json({
-        has_custom_domain: false,
-        worker_url: c.env.CUSTOM_DOMAIN 
-          ? `https://${subdomain}.${c.env.CUSTOM_DOMAIN}`
-          : `https://${c.env.WORKERS_DEV_SUBDOMAIN || 'my-worker'}.workers.dev/${subdomain}`
-      });
-    }
-    
-    // Get custom hostname status from Cloudflare
-    const status = await getCustomHostnameStatus(c.env, project.custom_hostname);
-    
-    return c.json({
-      has_custom_domain: true,
-      custom_domain: project.custom_hostname,
-      status: status.status,
-      ssl_status: status.ssl?.status,
-      verification_errors: status.verification_errors || [],
-      worker_url: c.env.CUSTOM_DOMAIN 
-        ? `https://${subdomain}.${c.env.CUSTOM_DOMAIN}`
-        : `https://${c.env.WORKERS_DEV_SUBDOMAIN || 'my-worker'}.workers.dev/${subdomain}`,
-      is_active: status.status === 'active'
-    });
+    return c.json(await SmokeTestStaticAssetUpload(c.env));
   } catch (error) {
-    console.error('Error checking custom domain status:', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    return c.text(`Internal server error: ${errorMessage}`, 500);
+    return c.json({ ok: false, error: errorMessage(error) }, 500);
   }
 });
+
+app.get('/api/debug/static-site', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
+
+  try {
+    return c.json(await SmokeTestStaticSiteDeploy(c.env));
+  } catch (error) {
+    return c.json({ ok: false, error: errorMessage(error) }, 500);
+  }
+});
+
+app.delete('/api/sites/:slug', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
+
+  const slug = normalizeSlug(c.req.param('slug'));
+  const site = await GetSiteBySlug(c.var.db, slug);
+
+  if (!site) {
+    return c.json({ error: 'Site not found' }, 404);
+  }
+
+  if (site.owner_email !== identity.email) {
+    return c.json({ error: 'Only the owner can delete this site' }, 403);
+  }
+
+  await DeleteScriptInDispatchNamespace(c.env, slug);
+  await c.env.DB.prepare('DELETE FROM sites WHERE id = ?').bind(site.id).run();
+
+  return c.json({ deleted: true });
+});
+
+app.get('*', async (c) => {
+  const identity = requireAccessIdentity(c.req.raw, c.env);
+  if (identity instanceof Response) return identity;
+
+  const slug = slugFromRequest(c.req.raw, c.env);
+
+  if (!slug) {
+    return c.redirect(deployPath(c.env));
+  }
+
+  const site = await GetSiteBySlug(c.var.db, slug);
+
+  if (!site) {
+    return c.html(renderNotFound(siteDomain(c.env), deployPath(c.env)), 404);
+  }
+
+  if (shouldRedirectDemoSiteRoot(c.req.raw, c.env, site.slug)) {
+    const url = new URL(c.req.url);
+    url.pathname = `${url.pathname}/`;
+    return c.redirect(url.toString(), 308);
+  }
+
+  try {
+    const worker = c.env.dispatcher.get(site.slug);
+    const response = await worker.fetch(requestForSite(c.req.raw, c.env, site.slug));
+    return await responseForSite(c.req.raw, c.env, site.slug, response);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Worker not found')) {
+      return c.html(renderNotFound(siteDomain(c.env), deployPath(c.env)), 404);
+    }
+
+    console.error('Dispatch failed', error);
+    return c.text('Could not load internal site', 500);
+  }
+});
+
+function buildSite(name: string, slug: string, ownerEmail: string, now: string): Site {
+  return {
+    id: `site-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+    name,
+    slug,
+    owner_email: ownerEmail,
+    visibility: 'company',
+    created_at: now,
+    updated_at: now,
+    latest_deployment_id: null,
+  };
+}
+
+function slugFromRequest(request: Request, env: Env): string | null {
+  const url = new URL(request.url);
+  const domain = siteDomain(env);
+
+  if (url.hostname.endsWith(`.${domain}`)) {
+    return normalizeSlug(url.hostname.slice(0, -(domain.length + 1)));
+  }
+
+  if (env.DISABLE_ACCESS_IDENTITY_CHECK === 'true' && url.pathname.startsWith('/sites/')) {
+    return normalizeSlug(url.pathname.split('/')[2] || '');
+  }
+
+  return null;
+}
+
+function siteUrl(request: Request, env: Env, slug: string): string {
+  if (env.DISABLE_ACCESS_IDENTITY_CHECK === 'true') {
+    const url = new URL(request.url);
+    return `${url.origin}/sites/${slug}/`;
+  }
+
+  return `https://${slug}.${siteDomain(env)}`;
+}
+
+function requestForSite(request: Request, env: Env, slug: string): Request {
+  if (env.DISABLE_ACCESS_IDENTITY_CHECK !== 'true') {
+    return request;
+  }
+
+  const url = new URL(request.url);
+  const prefix = `/sites/${slug}`;
+
+  if (!url.pathname.startsWith(prefix)) {
+    return request;
+  }
+
+  url.pathname = url.pathname.slice(prefix.length) || '/';
+
+  return new Request(url.toString(), request);
+}
+
+async function responseForSite(request: Request, env: Env, slug: string, response: Response): Promise<Response> {
+  if (env.DISABLE_ACCESS_IDENTITY_CHECK !== 'true') {
+    return response;
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('text/html')) {
+    return response;
+  }
+
+  const html = await response.text();
+  const rewrittenHtml = rewriteDemoAssetUrls(html, slug);
+  const headers = new Headers(response.headers);
+  headers.delete('content-length');
+
+  return new Response(rewrittenHtml, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function rewriteDemoAssetUrls(html: string, slug: string): string {
+  const prefix = `/sites/${slug}`;
+
+  return html.replace(/\b(href|src)=(['"])(\/(?!\/|sites\/|cdn-cgi\/|api\/)[^'"]*)\2/g, (_match, attr, quote, path) => {
+    return `${attr}=${quote}${prefix}${path}${quote}`;
+  });
+}
+
+function shouldRedirectDemoSiteRoot(request: Request, env: Env, slug: string): boolean {
+  if (env.DISABLE_ACCESS_IDENTITY_CHECK !== 'true') {
+    return false;
+  }
+
+  const url = new URL(request.url);
+  return url.pathname === `/sites/${slug}`;
+}
+
+function siteDomain(env: Env): string {
+  return env.SITE_DOMAIN || 'internal-company.com';
+}
+
+function deployPath(env: Env): string {
+  return env.DEPLOY_PATH || '/deploy';
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Unknown error';
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export default app;

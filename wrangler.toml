@@ -1,11 +1,12 @@
-name = "workers-platform-template"
+name = "internal-sites-platform"
 main = "src/index.ts"
-compatibility_date = "2024-04-03"
+compatibility_date = "2026-06-16"
 compatibility_flags = ["nodejs_compat"]
 
-# Routes for custom domain support 
+# Routes for the deploy portal and protected internal sites.
 # routes = [
-#  { pattern = "*/*", zone_name = "yourdomain.com" }
+#  { pattern = "internal-company.com/deploy*", zone_name = "internal-company.com" },
+#  { pattern = "*.internal-company.com/*", zone_name = "internal-company.com" }
 # ]
 
 workers_dev = true
@@ -19,19 +20,18 @@ enabled = true
 
 [[ dispatch_namespaces ]]
 binding = "dispatcher"
-namespace = "workers-platform-template" # make sure this is the same as the DISPATCH_NAMESPACE_NAME var
+namespace = "internal-sites" # make sure this is the same as the DISPATCH_NAMESPACE_NAME var
 
 [[ d1_databases ]]
 binding = "DB"
-database_name = "workers-platform-template"
-database_id = "YOUR_DATABASE_ID_HERE"
+database_name = "internal-sites-platform"
+database_id = "4b54ea64-7b07-4370-a3a9-46a60badf066"
 preview_database_id = ""
 
 [vars]
-DISPATCH_NAMESPACE_NAME = "workers-platform-template"
-ACCOUNT_ID = "YOUR_ACCOUNT_ID_HERE"
-# Custom domain configuration - set these for your deployment
-CUSTOM_DOMAIN = "yourdomain.com"  # Your root domain (change this for your deployment)
-BUILDER_SUBDOMAIN = "build"     # Subdomain where the builder is hosted (build.yourdomain.com)
-FALLBACK_ORIGIN = "my.yourdomain.com"  # Fallback origin for custom hostnames (where CNAMEs point)
-CLOUDFLARE_ZONE_ID = "YOUR_ZONE_ID_HERE"  # Zone ID for custom hostname API calls
+DISPATCH_NAMESPACE_NAME = "internal-sites"
+ACCOUNT_ID = "ede31cad5fa379850e090febbeaba602"
+SITE_DOMAIN = "internal-company.com"
+DEPLOY_PATH = "/deploy"
+# Set to "true" only for local development without Cloudflare Access.
+DISABLE_ACCESS_IDENTITY_CHECK = "true"

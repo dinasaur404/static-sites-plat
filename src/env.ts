@@ -8,12 +8,15 @@ import { WorkerArgs } from './types';
  */
 export type Env = {
   dispatcher: Dispatcher;
-  DB: object;
+  DB: D1Database;
   DISPATCH_NAMESPACE_NAME: string;
   ACCOUNT_ID: string;
   DISPATCH_NAMESPACE_API_TOKEN: string;
-  CUSTOM_DOMAIN?: string;
-  BUILDER_SUBDOMAIN?: string;
+  SITE_DOMAIN: string;
+  DEPLOY_PATH?: string;
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_AUD?: string;
+  DISABLE_ACCESS_IDENTITY_CHECK?: string;
   CLOUDFLARE_ZONE_ID?: string;
   CLOUDFLARE_API_TOKEN?: string;
 }
